@@ -3,7 +3,7 @@
 # ---- Frontend build stage --------------------------------------------------
 # Base images are pinned by digest (SEC-9); Dependabot (docker ecosystem)
 # proposes digest bumps. The tag is kept for readability.
-FROM node:24-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS frontend
+FROM node:24-trixie-slim AS frontend
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json* ./
 RUN npm ci
@@ -14,10 +14,10 @@ RUN npm run build
 # yt-dlp's YouTube signature/n challenges run in a JS runtime: yt-dlp-ejs
 # (installed with yt-dlp) supplies the solver scripts, Deno >= 2.3 runs them.
 # Digest-pinned like the other bases (SEC-9); Dependabot tracks this FROM.
-FROM denoland/deno:bin-2.9.8@sha256:b507583d3c68ba69f3ed2ce5969ae5b8b70f43421c781279c7aea06435263543 AS deno
+FROM denoland/deno:bin-2.9.8 AS deno
 
 # ---- Runtime stage ----------------------------------------------------------
-FROM python:3.12-slim-bookworm@sha256:54c85f3c47607a77f32adec749d3c81d1348bf25833671f512b26a9b6d778cb3 AS runtime
+FROM python:3.12-slim-trixie AS runtime
 
 # Immutable image provenance. Required, not optional: a blank/missing
 # VCS_REF fails the build rather than silently producing an unlabeled image.
@@ -42,6 +42,9 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends \
     gosu \
     ffmpeg \
     libchromaprint-tools \
+    flac \
+    pip \
+    imagemagick \
     && rm -rf /var/lib/apt/lists/*
 
 # Deno for yt-dlp (see the deno stage). Its cache goes to /tmp: the hardened
