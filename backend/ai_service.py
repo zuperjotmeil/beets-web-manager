@@ -23,13 +23,12 @@ from backend.pending_review_store import QUALITY_UPGRADE_INFORMATIONAL, _pending
 from backend.playlist_service import _music_format_preferences
 from backend.ai_batch_state_service import _AI_BATCH_FAILED_FOLDER_STATUSES, _AI_BATCH_IMPORTED_FOLDER_STATUSES, _AI_BATCH_MAX_AI_WORKERS, _AI_BATCH_POLICY_WARNING_STATUSES, _AI_BATCH_QUEUED_FOLDER_STATUSES, _AI_BATCH_REPLACEMENT_FOLDER_STATUSES, _AI_BATCH_RETRYABLE_FOLDER_STATUSES, _AI_BATCH_REVIEW_FOLDER_STATUSES, _AI_BATCH_SKIPPED_FOLDER_STATUSES, _AI_BATCH_SOURCE_MISSING_FOLDER_STATUSES, _AI_BATCH_TERMINAL_STATUSES, _AI_BATCH_UNFINISHED_FOLDER_STATUSES, _MUSIC_FORMAT_POLICY_HANDLED_MESSAGE, _ai_batch_active_workers, _ai_batch_commit, _ai_batch_effective_folder_status, _ai_batch_mark_folder, _ai_batch_public_state, _ai_batch_recalculate_batch_state, _ai_batch_state_lock, _ai_batch_terminal_summary, _ai_batch_worker_lock, _ai_batch_worker_registered, _ai_batch_write_state, _get_ai_batch_store, _is_music_format_policy_handled_error, _music_format_policy_review_note
 from backend.import_reconciliation_service import _ai_batch_reconcile_state
-from backend.ai_evidence_service import _AI_EVIDENCE_DISC_FOLDER_RE
 from backend.app_runtime import _MB_UUID_RE, _extract_mb_uuid, _path_is_under, _redact_security_text, DOWNLOADS_ALLOWED_ROOTS, TORRENT_SOURCE_ROOTS, validated_downloads_root
 from backend.slskd import APP_DOWNLOAD_MARKER, RECOVERY_ORIGINAL_NAMES_SIDECAR, app_download_marker_valid, stage_selected_audio_files as _stage_selected_audio_files_impl
 from backend.audio_preferences import AudioInspectionIncomplete, mark_needs_replacement as _mark_music_format_needs_replacement, validate_audio_tree as _validate_audio_tree_preferences, handle_rejected_download as _handle_rejected_audio_download
 from helpers_mb import _mb_release_search, _fetch_mb_release_candidate, acoustid_api_key
 from backend.beets_adapter import lib, beets_adapter, BeetsError, BeetsUnavailableError, BeetsAuthError
-from backend.import_identity import _recursive_audio, identify_import_folder
+from backend.import_identity import SIBLING_MEDIA_REASON, WalkBudget, verify_disc_set, _recursive_audio, audio_tree, folder_edition_layout, identify_import_folder, is_hidden_entry, sibling_media_folders, tree_layout, tree_totals
 import backend.composite_workflows as composite_workflows
 from backend.acoustid_service import _acoustid_lookup_cached_outcome, _acoustid_multi_file, acoustid_failure_status, _album_track_norm, _audio_identity_score, _playlist_artist_name_score
 from backend.artwork_service import _fetch_artwork_after_retag
@@ -37,7 +36,7 @@ from backend.slskd_service import _normalise_wanted_tracks, _slskd_file_wanted_m
 from backend.matching_service import _ai_api_key, _ai_model_and_endpoint, _album_preflight_folder, _best_album_track_match, _compact_preflight, _fetch_mb_release_tracklist, _folder_release_preflight, _invalidate_lib_cache, _preflight_match_ratio, _preflight_oversized_subset_complete, _preflight_tracklist_gate_ok
 from backend.app_runtime import jobs
 from backend.musicbrainz_service import _artist_folder_key, _discogs_release_fallback_candidate, _mb_release_search_by_folder_tracks
-from backend.serializers import _compact_mb_candidate, _import_review_cleanup_roots, _resolve_import_review_source_path, _resolve_import_scan_root
+from backend.serializers import _compact_mb_candidate, _import_review_cleanup_roots, _resolve_import_review_source_path, _resolve_import_scan_root, import_root_guard
 from backend.pending_review_store import _import_review_folder_signature, _pending_review_has_path, _pending_review_path_key, _pending_review_path_set
 from backend.plex_service import _trigger_plex_refresh
 
@@ -1331,12 +1330,22 @@ def _ai_suggest_folder_internal(folder_path: str, existing_album_id: int = 0,
             retry_artist = _s(discogs_fallback.get("artist")) or guessed_artist
             retry_album = _s(discogs_fallback.get("album")) or guessed_album
             if not mb_unavailable and (retry_artist != guessed_artist or retry_album != guessed_album):
-                mb_candidates = _mb_release_search(retry_album, retry_artist, limit=8,
-                                                   year=guessed_year, track_count=folder_track_count,
-                                                   artist_mbid=guessed_artist_mbid, log=mb_search_log)
-    mb_search_failed = any(
-        "failed" in line.lower() or "warn:" in line.lower() for line in mb_search_log
-    )
+                try:
+                    mb_candidates = _mb_release_search(retry_album, retry_artist, limit=8,
+                                                       year=guessed_year, track_count=folder_track_count,
+                                                       artist_mbid=guessed_artist_mbid, log=mb_search_log)
+                except provider_boundary.ProviderError as exc:
+                    mb_unavailable, mb_candidates = True, []
+                    mb_search_log.append(f"WARN: MusicBrainz lookup failed: {exc}")
+    # The failure decision comes from the search calls themselves: the helpers
+    # raise ProviderError when MusicBrainz could not be asked (outage, timeout,
+    # 429, 5xx, malformed reply). A 4xx refusal of one query is an empty answer
+    # by the helpers' contract. Never decided from mb_search_log text, which
+    # also quotes album/artist names (e.g. "Mission Failed").
+    mb_search_failed = mb_unavailable
+    if mb_search_failed:
+        # Fixed text only: the lookup lines can quote a provider body.
+        _app_logger.warning("MusicBrainz lookup failed during Find Match (provider unavailable)")
 
     # ── AcoustID winner injection ─────────────────────────────────────────────
     # If 3+ independently fingerprinted tracks agree on a release not yet in
@@ -1469,8 +1478,12 @@ def _ai_suggest_folder_internal(folder_path: str, existing_album_id: int = 0,
 
     if not mb_candidates:
         if mb_search_failed:
+            # The stored reason is shown in the Review Queue: fixed words only.
+            # The lookup errors stay in the job log (mb_search_log).
             no_candidates_reason = (
-                "MusicBrainz lookup failed: " + "; ".join(mb_search_log[-2:])
+                "MusicBrainz lookup failed: MusicBrainz was unavailable or rate-limited, so no release "
+                "could be searched for this folder. Try Find Match again in a few minutes, or enter a "
+                "MusicBrainz Release Group ID."
             )
         elif not guessed_artist and not guessed_album:
             no_candidates_reason = (
@@ -1496,7 +1509,9 @@ def _ai_suggest_folder_internal(folder_path: str, existing_album_id: int = 0,
             "reason": no_candidates_reason,
             "mb_albumid": "",
             "mb_valid": False,
-            "discogs_candidate": discogs_fallback or None,
+            # During a MusicBrainz failure "MB has no match" is unproven, so no
+            # Discogs fallback is offered (it would invite a duplicate submission).
+            "discogs_candidate": (discogs_fallback or None) if not mb_search_failed else None,
         }
         evidence = _ai_match_evidence_packet(
             "fresh_import",
@@ -2093,17 +2108,32 @@ def _ai_batch_initial_state(batch_job_id: str, source_path: str, job_id: str = "
     }
 
 
-def _ai_batch_find_audio_dirs(root: str, log: Optional[List[str]] = None,
-                              unreadable: Optional[List[str]] = None) -> List[str]:
-    """Album folders under a validated scan root (F1): every folder that holds
-    audio, with a Disc N / CD N subfolder folded into its album folder. A
-    local walk: Web Manager mounts the downloads root. Symlinks and hidden
-    folders are not followed; a folder holding a linked audio file or a linked
-    subfolder is still returned (Stage 1 refuses it as ``symlinked_audio``)
-    and each link is logged by name. A folder the per-folder import checks refuse
-    (an approved root itself, e.g. loose files directly in Downloads) is
-    logged and left in place, never imported. A folder the walk cannot read
-    is logged and appended to ``unreadable``. An app-managed download folder
+def _ai_batch_discover_units(root: str, log: Optional[List[str]] = None,
+                             unreadable: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """INVARIANT D: the import units under a validated scan root, as
+    ``[{"path", "layout"}]`` sorted by path. Shared by the batch
+    (``_ai_batch_find_audio_dirs``) and the import preview, so both always
+    agree. ``layout`` is ``backend.matching.edition_layout.classify_unit``
+    for the unit; a non-empty ``layout["conflict"]`` is what Stage 1 refuses
+    it as (``mixed_editions`` / ``ambiguous_layout``) and sends to Review.
+
+    - Units never overlap: a unit holds every file below it, and no folder
+      below a unit is another unit.
+    - A folder where more than one grouping is plausible (medium or format
+      subfolders, those next to other subfolders, loose audio next to
+      subfolders) is ONE unit, never split and never dropped.
+    - A lone ``CD 1`` / ``Tape 2`` / ``FLAC`` subfolder with nothing else
+      beside it is its own unit; an artist folder (only plain album
+      subfolders) is not a unit, each album is.
+    - A folder the import checks refuse as a folder (an approved root such as
+      Downloads) is never a unit: its loose files are logged and left in
+      place, and its subfolders are decided on their own.
+
+    A local walk: Web Manager mounts the downloads root. Hidden folders and
+    links are never followed; a linked file or folder counts as content of its
+    folder, so that folder is a unit Stage 1 refuses as ``symlinked_audio``,
+    and each link is logged by name (QA-N4). A folder the walk cannot read is
+    logged and appended to ``unreadable``. An app-managed download folder
     (playlist/acquisition output) nested under the scan root is logged and
     skipped: its own workflow imports it."""
     base, err = _resolve_import_scan_root(root)  # callers check too; stored state is untrusted
@@ -2111,6 +2141,20 @@ def _ai_batch_find_audio_dirs(root: str, log: Optional[List[str]] = None,
         raise RuntimeError(f"Import source folder refused: {err}")
     if not base.is_dir():
         raise RuntimeError(f"Import source folder not found: {root}")
+    return _ai_batch_walk_units(base, log, unreadable)
+
+
+def _ai_batch_walk_units(base: Path, log: Optional[List[str]] = None,
+                         unreadable: Optional[List[str]] = None,
+                         budget: Optional[WalkBudget] = None) -> List[Dict[str, Any]]:
+    """Walk an ALREADY VALIDATED folder (``_ai_batch_discover_units`` checks a
+    batch scan root; the import preview checks its own source path, which
+    may be the music library) and classify it into INVARIANT D units.
+
+    A walk that did not finish (S3: the folder changed or became a link
+    during it; S4: ``budget`` reached) yields no units: ``base`` is
+    reported unreadable and nothing is guessed. The preview passes a budget;
+    the batch job walks its whole scan root."""
     skipped_unreadable = unreadable if unreadable is not None else []
 
     def _on_walk_error(exc: OSError) -> None:
@@ -2122,37 +2166,132 @@ def _ai_batch_find_audio_dirs(root: str, log: Optional[List[str]] = None,
     # app's private roots stay out of a user scan even without ownership proof
     # (#566): skipping moves nothing.
     skip_managed = not (_app_managed_download_path(base) or _in_app_private_root(base))
-    found = set()
-    for dirpath, dirnames, filenames in os.walk(base, onerror=_on_walk_error):
-        here = Path(dirpath)
-        kept = []
-        for d in sorted(d for d in dirnames if not d.startswith(".")):
-            if skip_managed and (_app_managed_download_path(here / d) or _in_app_private_root(here / d)):
-                if log is not None:
-                    log.append(f"app-managed download folder skipped: {here / d}")
-                continue
-            kept.append(d)
-        dirnames[:] = kept
-        # Linked audio and linked subfolders are never followed or imported,
-        # but their folder is queued so Stage 1 refuses it as symlinked_audio
-        # with a review row, and each link is logged by name (QA-N4).
-        linked = [here / n for n in kept if (here / n).is_symlink() or os.path.isjunction(here / n)]
-        linked += [here / f for f in filenames if Path(f).suffix.lower() in AUDIO_EXT and (here / f).is_symlink()]
-        for p in linked:
+
+    def prune(path: Path) -> bool:
+        if skip_managed and (_app_managed_download_path(path) or _in_app_private_root(path)):
             if log is not None:
-                log.append(f"symlink not followed, never imported: {p}")
-        if not linked and not any(Path(f).suffix.lower() in AUDIO_EXT for f in filenames):
+                log.append(f"app-managed download folder skipped: {path}")
+            return True
+        return False
+
+    linked: List[Path] = []
+    tree = audio_tree(base, _on_walk_error, prune, linked, budget)
+    if tree.incomplete:
+        too_large = bool(budget is not None and budget.incomplete)
+        why = ("it holds more than the scan limit of files and folders, or took too long to read"
+               if too_large else "it could not be read completely, or it changed during the scan")
+        if log is not None:
+            log.append(f"ERROR: folder not checked completely ({why}); nothing imported from it: {base}")
+        raise ScanRootUnreadable(f"The folder {base} was not checked completely ({why}), so nothing was "
+                                 "queued.", too_large=too_large, covered=budget.seen if budget else 0)
+    for p in linked:
+        if log is not None:
+            log.append(f"symlink not followed, never imported: {p}")
+    return _ai_batch_units_from_tree(tree, base, log)
+
+
+class ScanRootUnreadable(RuntimeError):
+    """#894 F4/F6: a scan root that could not be walked completely (its top
+    folder cannot be listed or changed during the walk, the walk budget ran
+    out, or the approved roots could not be checked). The batch fails with
+    this message and the preview reports it: never "ok" with 0 folders."""
+
+    def __init__(self, message: str, *, too_large: bool = False, covered: int = 0):
+        super().__init__(message)
+        self.too_large, self.covered = too_large, covered
+
+
+def _ai_batch_units_from_tree(tree: Dict[Path, Tuple[int, List[str]]], base: Path,
+                              log: Optional[List[str]] = None,
+                              extra_roots: Any = ()) -> List[Dict[str, Any]]:
+    """INVARIANT D units of an ``import_identity.audio_tree`` below ``base``:
+    the ONE classification every source uses (the local walk, the qBittorrent
+    source over its torrent-owned files, the import preview), so they always
+    agree. Top-down, a folder ``classify_unit`` calls a unit is one (it holds
+    everything below it); otherwise its subfolders are decided on their own.
+
+    Approved roots are discovery boundaries (F2/F3): a folder that is, or
+    holds below it, an approved root (``_import_review_cleanup_roots`` plus
+    ``extra_roots``) is never a unit, and neither is a folder the import
+    checks refuse as a folder. Their loose files are logged and left in
+    place; their subfolders are decided on their own. "Is or holds a root"
+    is decided by folder identity (S1, ``import_root_guard``), built once.
+
+    B1: a folder with an unreadable subfolder (``tree.unreadable``) is the
+    unit, whatever its layout, so Stage 1 refuses it as
+    ``unverifiable_folder`` instead of importing the readable part alone.
+
+    Each unit carries ``validated``: it passed the source-folder checks
+    here, so ``_ai_batch_unit_refusal`` need not repeat them (N-d)."""
+    try:
+        guard = import_root_guard(allow_music=True, extra_roots=extra_roots)
+    except OSError as exc:
+        if log is not None:
+            log.append(f"ERROR: approved roots could not be checked, nothing imported ({type(exc).__name__})")
+        raise ScanRootUnreadable(f"The approved import folders could not be checked ({type(exc).__name__}), "
+                                 "so nothing was queued.") from exc
+    blocked = getattr(tree, "unreadable", set())
+    sibling_cache: Dict[Path, Any] = {}  # one scan per parent folder (#894 QA F3)
+    tag_budget = WalkBudget()  # every disc-set tag read of this discovery (#894 N4)
+    totals = tree_totals(tree)
+    units: List[Dict[str, Any]] = []
+    stack = [base]
+    while stack:
+        d = stack.pop()
+        if d not in tree:
             continue
-        if here != base and _AI_EVIDENCE_DISC_FOLDER_RE.match(here.name):
-            here = here.parent
-        found.add(str(here))
-    return [folder for folder in sorted(found) if not _ai_batch_unit_refusal(folder, log)]
+        loose, kids = tree[d]
+        layout = tree_layout(tree, d, totals)
+        if d in blocked:
+            continue  # unreadable itself: logged and counted, never a unit
+        if any(d / k in blocked for k in kids):
+            layout = {**layout, "action": "unit"}
+        if layout["action"] == "none":
+            continue
+        if layout["action"] == "unit":
+            # One check per unit (N-d): the resolver also refuses a folder that
+            # is or holds an approved root, by identity (S1).
+            _ok, refused = _resolve_import_review_source_path(str(d), allow_music=True, expected_type="dir",
+                                                              guard=guard)
+            if not refused:
+                # N-h: one disc, medium or format folder whose siblings on disk
+                # are the other parts (a torrent owning only "CD1", or discs
+                # loose in a root). Stage 1 refuses it; the preview shows it.
+                if not layout.get("conflict") and sibling_media_folders(d, sibling_cache):
+                    layout = {**layout, "conflict": "mixed_editions", "mixed": True,
+                              "reason": SIBLING_MEDIA_REASON}
+                # #894 F2: a multi-disc set is one album only when its tags
+                # agree (as Stage 1 checks again), so the preview says so too.
+                if not layout.get("conflict") and layout.get("verify"):
+                    refused_set = verify_disc_set(d, layout, tag_budget)
+                    if refused_set:
+                        layout = {**layout, "conflict": "ambiguous_layout", "mixed": True,
+                                  "reason": refused_set}
+                units.append({"path": str(d), "layout": layout, "validated": True})
+                continue
+            if loose and log is not None:
+                log.append(f"folder left in place (not importable as a folder: {refused}): {d}")
+        stack.extend(d / k for k in kids if totals.get(d / k, 0))
+    return sorted(units, key=lambda u: u["path"])
 
 
-def _ai_batch_unit_refusal(folder: str, log: Optional[List[str]] = None) -> str:
+def _ai_batch_find_audio_dirs(root: str, log: Optional[List[str]] = None,
+                              unreadable: Optional[List[str]] = None) -> List[str]:
+    """The batch's album folders (F1): the INVARIANT D units of
+    ``_ai_batch_discover_units``, minus the ones the per-folder checks skip
+    (``_ai_batch_unit_refusal``, logged). A unit with a layout conflict is
+    kept: Stage 1 refuses it and sends it to Review."""
+    return [u["path"] for u in _ai_batch_discover_units(root, log, unreadable)
+            if not _ai_batch_unit_refusal(u["path"], log, validated=u.get("validated", False))]
+
+
+def _ai_batch_unit_refusal(folder: str, log: Optional[List[str]] = None, validated: bool = False) -> str:
     """Reason code when a discovered album folder must not be queued, else "".
-    Shared by the local walk and the qBittorrent source."""
-    _ok, err = _resolve_import_review_source_path(folder, allow_music=True, expected_type="dir")
+    Shared by the local walk, the qBittorrent source and the import preview.
+    ``validated``: discovery already ran the source-folder checks (N-d)."""
+    err = None
+    if not validated:
+        _ok, err = _resolve_import_review_source_path(folder, allow_music=True, expected_type="dir")
     if err:
         if log is not None:
             log.append(f"folder left in place (not importable as a folder: {err}): {folder}")
@@ -2243,11 +2382,13 @@ def _ai_batch_qbit_units(inventory, log: List[str], cancel_event=None,
     qBittorrent reports complete and selected, that exist as regular files
     under a torrent/downloads root (no link below the root), are non-empty
     audio, not app-managed, not in the library, and not already taken by an
-    earlier torrent (same device+inode; torrents in hash order) are kept. A
-    Disc N folder folds into its album folder, as in the local walk. Reads
+    earlier torrent (same device+inode; torrents in hash order) are kept. Reads
     only lstat; no directory is listed. ``file_ids``, when given, receives
     each unit's ``{relative name: [st_dev, st_ino, st_size]}`` from that
-    lstat, re-checked when the unit is processed (F2)."""
+    lstat, re-checked when the unit is processed (F2). The units are the
+    INVARIANT D units (``_ai_batch_units_from_tree``) of the tree those files
+    form, the rule of the local walk; dot-named files and folders are left
+    out (``hidden``), as on the local walk."""
     roots = _qbit_source_roots()
     counts: Dict[str, int] = {}
     samples: List[Dict[str, str]] = []
@@ -2271,6 +2412,7 @@ def _ai_batch_qbit_units(inventory, log: List[str], cancel_event=None,
 
     seen: set = set()
     found: Dict[str, List[str]] = {}
+    owned: Dict[str, list] = {}
     for torrent, files in inventory:
         if cancel_event and cancel_event.is_set():
             raise RuntimeError("cancelled")
@@ -2344,17 +2486,36 @@ def _ai_batch_qbit_units(inventory, log: List[str], cancel_event=None,
                 exclude("duplicate", path, tname)
                 continue
             seen.add(key)
-            unit = os.path.dirname(path)
-            if unit != root and _AI_EVIDENCE_DISC_FOLDER_RE.match(os.path.basename(unit)):
-                unit = os.path.dirname(unit)
-            if unit in roots:
-                exclude("protected_location", path, tname)  # loose file in a downloads root
+            if any(is_hidden_entry(part) for part in Path(path).relative_to(root).parts):
+                exclude("hidden", path, tname)  # F4: Beets skips dot-entries too
                 continue
-            found.setdefault(unit, []).append((path, [st.st_dev, st.st_ino, st.st_size]))
+            owned.setdefault(root, []).append((path, [st.st_dev, st.st_ino, st.st_size], tname))
+    # F1 / INVARIANT D: the units come from the SAME classification as the
+    # local walk, over the tree of torrent-owned files only.
+    for root, files in owned.items():
+        tree: Dict[Path, Tuple[int, List[str]]] = {}
+        known: set = set()  # N-d: folders already linked to their parent
+        for path, _ident, _t in files:
+            folder = Path(path).parent
+            chain = [folder] + [a for a in folder.parents if a == Path(root) or Path(root) in a.parents]
+            for child, parent in zip(chain, chain[1:]):
+                if child in known:
+                    break  # its ancestors are linked already
+                known.add(child)
+                tree.setdefault(parent, (0, []))[1].append(child.name)
+            loose, kids = tree.setdefault(folder, (0, []))
+            tree[folder] = (loose + 1, kids)
+        unit_paths = {Path(u["path"]) for u in _ai_batch_units_from_tree(tree, Path(root), log, roots)}
+        for path, ident, tname in files:
+            unit = next((u for u in Path(path).parents if u in unit_paths), None)
+            if unit is None:
+                exclude("protected_location", path, tname)  # loose in a root, or in a folder holding one
+                continue
+            found.setdefault(str(unit), []).append((path, ident))
     units: Dict[str, List[str]] = {}
     for unit in sorted(found):
         entries = found.pop(unit)
-        refusal = _ai_batch_unit_refusal(unit, log)
+        refusal = _ai_batch_unit_refusal(unit, log, validated=True)  # validated by discovery
         if refusal:
             for path, _ident in entries:
                 exclude(refusal, path, "")
@@ -2670,6 +2831,30 @@ def _ai_batch_queue_pending_review(folder: str, suggestion: Dict[str, Any], evid
 _AI_BATCH_SKIP_REASON_ORDER = ("duplicate", "blank_identity", "plugin_skip", "no_strong_match", "no_candidates")
 
 
+#: Beets plugins that give the importer release candidates. Without one,
+#: Beets (2.x) has no metadata source and finds no candidate for anything.
+BEETS_METADATA_SOURCE_PLUGINS = frozenset({"musicbrainz", "discogs", "deezer", "spotify", "beatport"})
+
+#: Q1b-D03: the real reason behind "no candidates" when no source is loaded.
+NO_METADATA_SOURCE_REASON = ("Beets has no metadata source: the musicbrainz plugin is not enabled in Beets' "
+                             "config.yaml, so Beets cannot look up any release. Add musicbrainz to the plugins "
+                             "list in Beets' config and restart Web Manager.")
+
+
+def beets_metadata_source_loaded(status: Optional[Dict[str, Any]] = None) -> Optional[bool]:
+    """True/False when the plugin status lists Beets' loaded plugins, None when
+    it does not say (an unknown is never reported as missing)."""
+    if status is None:
+        try:
+            status = beets_adapter.get_plugin_status() or {}
+        except Exception:
+            return None
+    loaded = status.get("loaded_plugins") if isinstance(status, dict) else None
+    if not isinstance(loaded, list):
+        return None
+    return bool(BEETS_METADATA_SOURCE_PLUGINS & {_s(name).strip().lower() for name in loaded})
+
+
 def _ai_batch_evidence_capabilities() -> Dict[str, Any]:
     """The evidence this batch can use (I-12), read once per run.
     ``beets_fingerprinting``: Beets' chroma plugin with fpcalc, so Stage 1
@@ -2680,19 +2865,22 @@ def _ai_batch_evidence_capabilities() -> Dict[str, Any]:
         st = beets_adapter.get_plugin_status() or {}
         chroma = "mbsubmit" in (st.get("capabilities") or []) and st.get("fpcalc_available", True) is not False
     except Exception:
-        chroma = False
-    return {"beets_fingerprinting": bool(chroma), "acoustid_key": bool(acoustid_api_key()),
+        st, chroma = {}, False
+    return {"beets_fingerprinting": bool(chroma), "beets_metadata_source": beets_metadata_source_loaded(st), "acoustid_key": bool(acoustid_api_key()),
             "ai_configured": bool(_ai_api_key())}
 
 
 def _ai_batch_capability_warnings(caps: Dict[str, Any]) -> List[str]:
     warnings = []
+    if caps.get("beets_metadata_source") is False:
+        warnings.append(NO_METADATA_SOURCE_REASON)
     if not caps.get("beets_fingerprinting"):
         warnings.append("Beets fingerprinting (chroma plugin with fpcalc) is not available: Beets matches "
                         "on tags, titles and durations only. Its strong matches still import.")
     if not caps.get("acoustid_key"):
-        warnings.append("No AcoustID API key: folders Beets skips cannot be proven by fingerprint, so they "
-                        "go to review and are never re-imported automatically.")
+        warnings.append("No AcoustID API key: a folder Beets skips can still import automatically when every "
+                        "file carries its MusicBrainz Recording ID in its tags. Other skipped folders cannot be "
+                        "proven by fingerprint, so they go to review.")
     return warnings
 
 
@@ -2766,6 +2954,16 @@ def _ai_batch_albums_missing_release_group(album_ids: List[Any]) -> List[int]:
     return missing
 
 
+def _stage2b_failure_message(kept_album_ids: List[int]) -> str:
+    """The plain, user-facing reason a Stage 2b pinned import failed."""
+    if kept_album_ids:
+        return (f"Beets imported this folder as album_id {', '.join(str(a) for a in kept_album_ids)}, but the "
+                "automatic import did not finish its checks (it was stopped or a check failed). The album was "
+                "kept; check it in Library. This folder will not be imported again.")
+    return ("Beets did not confirm the proven release, so nothing was imported. "
+            "The job log has the details.")
+
+
 def _ai_batch_review_suggestion(folder: str, reason: str, identity: Dict[str, Any]) -> Dict[str, Any]:
     """The review row's suggestion: the best deterministic candidate (never
     an AI pick). The full FolderIdentity goes in the evidence.
@@ -2782,23 +2980,41 @@ def _ai_batch_review_suggestion(folder: str, reason: str, identity: Dict[str, An
     top = (identity.get("candidates") or [{}])[0]
     pf = (top.get("evidence") or {}).get("preflight") or {}
     name = Path(folder).name
-    artist = _s(pf.get("release_artist")) or name
-    album = _s(pf.get("release_title")) or name
+    # Q1 D06 / Q1b: what the folder's own files say (embedded artist/album/year
+    # tags, else a cleaned folder-name guess) -- never the raw folder name as
+    # the artist, and the real track count and year instead of 0. Display only:
+    # these fields are not identity (the IDs below are).
+    try:
+        ev = _build_folder_evidence(folder)
+    except Exception:
+        ev = {}
+    # Consistent source tags first, then the folder-name guess (#894 review).
+    own_artist = _s(ev.get("tag_artist")) or _s(ev.get("guessed_artist")) or name
+    own_album = _s(ev.get("tag_album")) or _s(ev.get("guessed_album")) or name
+    detected = {
+        "year": _s(ev.get("guessed_year")),
+        "track_count": int((identity.get("evidence_capabilities") or {}).get("audio_files")
+                           or ev.get("total_audio_count") or 0),
+    }
     why = ", ".join(reasons) or "not eligible"
     if any(_s(r).startswith("release_lookup_failed") for r in reasons):
         # The surviving sibling must not pose as the answer in ANY field. Its
         # preflight name would otherwise leak into detected_album/detected_artist
-        # (and the fallback row that reads them), so fall back to neutral
-        # folder-derived text like the no-candidate ``plain_suggestion`` path.
+        # (and the fallback row that reads them), so fall back to the folder's
+        # own evidence like the no-candidate ``plain_suggestion`` path.
         return {
-            "artist": name, "albumartist": name, "album": name,
+            "artist": own_artist, "albumartist": own_artist, "album": own_album, **detected,
             "mb_albumid": "", "mb_releasegroupid": "",
             "confidence": "low",
             "reason": f"Beets skipped this folder ({reason or 'not matched'}). "
                       f"The best MusicBrainz candidate could not be evaluated ({why}); sent to review.",
         }
+    # The row's artist/album are the folder's own (source tags); the
+    # candidate's names are shown beside them, never instead of them: a
+    # disagreeing candidate must not relabel the files (#894 review).
     return {
-        "artist": artist, "albumartist": artist, "album": album,
+        "artist": own_artist, "albumartist": own_artist, "album": own_album, **detected,
+        "candidate_artist": _s(pf.get("release_artist")), "candidate_album": _s(pf.get("release_title")),
         "mb_albumid": _s(top.get("representative_release_id")),
         "mb_releasegroupid": _s(top.get("release_group_id")),
         "confidence": "low",
@@ -2818,7 +3034,12 @@ def _ai_batch_preimport_check(folder: str):
       is a link Beets would follow (F3, B1). Links at or above the configured
       root are the operator's own mount and are allowed (as in #399).
     - ``unverifiable_folder``: not an absolute path, outside every configured root, a part of it
-      cannot be read (F4), or no audio Web Manager can read was found."""
+      cannot be read (F4), or no audio Web Manager can read was found.
+    - ``mixed_editions`` (Q1b-D06) / ``ambiguous_layout`` (INVARIANT D):
+      several editions or media of one release side by side, or more than one
+      plausible grouping of the files (``backend.matching.edition_layout.
+      classify_layout``, the rule discovery also uses); Beets would split or
+      merge albums, so a person decides in Review."""
     def conflict(kind: str, why: str, paths: List[str]):
         return [], {"conflict": kind, "reason": f"{kind}: {why}; import refused", "paths": paths}
 
@@ -2850,6 +3071,17 @@ def _ai_batch_preimport_check(folder: str):
         return conflict("unverifiable_folder", "part of the folder could not be read", sorted(unreadable))
     if not audio_files:
         return conflict("unverifiable_folder", "no audio file Web Manager can read was found", [])
+    layout = folder_edition_layout(folder)
+    if layout:
+        kind = str(layout["conflict"])
+        return [], {"conflict": kind, "reason": f"{kind}: {layout['reason']} Import refused.",
+                    "paths": list(layout["part_paths"]), "edition_layout": layout}
+    # N-h: a disc or media folder (a torrent owning only "CD1") whose parent
+    # on disk holds other media folders with audio is one part of a release.
+    siblings = sibling_media_folders(path)
+    if siblings:
+        return [], {"conflict": "mixed_editions", "reason": f"mixed_editions: {SIBLING_MEDIA_REASON} Import refused.",
+                    "paths": [str(path), *siblings]}
     return audio_files, None
 
 
@@ -2907,6 +3139,8 @@ def _ai_batch_process_folder(state: Dict[str, Any], fid: str, log: list, cancel_
 
     def failed(err: Any) -> None:
         outcome = _ai_batch_import_failure_outcome(err)
+        if isinstance(err, AudioInspectionIncomplete):
+            log.append(f"  Audio inspection: {_redact_security_text(_s(err))[:500]}")
         log.append(f"  Import outcome: {outcome['reason']}")
         mark(status=outcome["status"], current_step=outcome["current_step"], failure_reason=outcome["reason"])
 
@@ -3094,9 +3328,12 @@ def _ai_batch_process_folder(state: Dict[str, Any], fid: str, log: list, cancel_
             log.append(f"  {reason}")
             review(plain_suggestion(reason),
                    {"origin_step": "pre_import", "conflict": conflict["conflict"],
-                    # symlinked_paths: the links; unreadable_paths: folders it could not list.
-                    ("symlinked_paths" if conflict["conflict"] == "symlinked_audio" else "unreadable_paths"):
-                        conflict["paths"],
+                    # symlinked_paths: the links; edition_parts: the medium
+                    # subfolders; unreadable_paths: folders it could not list.
+                    {"symlinked_audio": "symlinked_paths", "mixed_editions": "edition_parts",
+                     "ambiguous_layout": "edition_parts"}.get(
+                        conflict["conflict"], "unreadable_paths"): conflict["paths"],
+                    **({"edition_layout": conflict["edition_layout"]} if conflict.get("edition_layout") else {}),
                     "ai_rank": None, "batch_job_id": batch_id},
                    failure_reason=conflict["conflict"], stage="done")
             return
@@ -3198,6 +3435,9 @@ def _ai_batch_process_folder(state: Dict[str, Any], fid: str, log: list, cancel_
                     "auto_import": {"eligible": False, "reasons": ["identify_failed"]}}
     auto = identity.get("auto_import") or {}
     suggestion = _ai_batch_review_suggestion(folder, reason, identity)
+    if reason == "no_candidates" and caps.get("beets_metadata_source") is False:
+        suggestion["reason"] = f"{NO_METADATA_SOURCE_REASON} {suggestion['reason']}"
+        log.append(f"  {NO_METADATA_SOURCE_REASON}")
     evidence = {"origin_step": "beets_skip", "beets_skip_reason": reason, "deterministic_decision": identity,
                 "ai_rank": None, "batch_job_id": batch_id}
     if dup["reason"]:
@@ -3238,13 +3478,32 @@ def _ai_batch_process_folder(state: Dict[str, Any], fid: str, log: list, cancel_
             # Policy-handled (terminal) or not inspected (retryable): no Review row.
             failed(ex)
             return
-        log.append(f"  Automatic import did not complete: {ex}")
-        suggestion["reason"] = f"Automatic import did not complete: {ex} " + suggestion["reason"]
-        kept = getattr(ex, "kept_album_ids", None)
+        kept = [a for a in (getattr(ex, "kept_album_ids", None) or []) if a]
+        # Raw exception text (provider/Beets responses) stays in the redacted
+        # log; the row, the stored decision and the folder state get a plain
+        # message (#894 review).
+        log.append(f"  Automatic import did not complete: {_redact_security_text(_s(ex))[:500]}")
+        _app_logger.warning("Automatic import did not complete: %s", type(ex).__name__)
+        plain = _stage2b_failure_message(kept)
+        suggestion["reason"] = f"Automatic import did not complete: {plain} " + suggestion["reason"]
+        evidence["stage2b_error"] = plain
+        # F2 (D04): the stored decision says what happened, not what was planned.
+        reasons = [*found["auto_import"]["reasons"], "automatic_import_failed"]
+        identity["auto_import"] = {**auto, "eligible": False, "reasons": reasons, "error": plain}
         if kept:
+            # The album is in the library: record it like a partial import, so
+            # the row offers no second import and a retry re-creates the row
+            # instead of importing the folder again (#894 review).
+            _invalidate_lib_cache()
             suggestion["kept_album_ids"] = kept
-        evidence["stage2b_error"] = _s(ex)
-        review(suggestion, evidence, failure_reason=_s(ex), stage="done")
+            evidence["kept_album_ids"] = kept
+            review(suggestion, evidence, status="review_required", current_step="imported; not verified",
+                   failure_reason=plain, stage="done", album_ids=kept, album_id=kept[0],
+                   imported_album_ids=kept, metadata_imported=True,
+                   auto_import={"eligible": False, "reasons": reasons})
+            return
+        review(suggestion, evidence, failure_reason=plain, stage="done",
+               auto_import={"eligible": False, "reasons": reasons})
         return
     if source_changed_during_import([aid]):
         return
@@ -3307,14 +3566,21 @@ def _ai_batch_run_folders(state: Dict[str, Any], log: list, cancel_event=None, u
     return "done"
 
 
+AUDIO_INSPECTION_INCOMPLETE_REASON = (
+    "Audio inspection did not finish (ffprobe could not read every file, often because storage or the "
+    "host was busy). Nothing was imported and the files were kept in place; retry this folder later.")
+
+
 def _ai_batch_import_failure_outcome(error: Any) -> Dict[str, str]:
     err = _s(error)
     if isinstance(error, AudioInspectionIncomplete):
         # Not a verdict on the audio: the folder stays retryable (import_failed).
+        # The exception can carry raw job/ffprobe text; the stored reason is
+        # plain (#894 N4) and the raw text stays in the redacted log.
         return {
             "status": "import_failed",
             "current_step": "audio inspection incomplete; retry",
-            "reason": err,
+            "reason": AUDIO_INSPECTION_INCOMPLETE_REASON,
         }
     if _is_music_format_policy_handled_error(err):
         return {
@@ -3643,32 +3909,142 @@ _recent_imports_lock = threading.Lock()
 
 
 def _record_recent_import(artist: str, album: str, year: int,
-                          track_count: int, mb_albumid: str, aldir: str):
-    """Append an album-level entry to the recent imports log."""
+                          track_count: int, mb_albumid: str, aldir: str,
+                          album_id: int = 0, mb_releasegroupid: str = "", *, transaction_id: str = ""):
+    """Append an album-level entry to the recent imports log. ``transaction_id``
+    is the confirmed import that created it, so a rollback removes exactly
+    this row (QA-N4)."""
     entry = {
         "artist": artist,
         "album": album,
         "year": year,
         "tracks": track_count,
         "mb_albumid": mb_albumid,
+        # WB-01: the library album and its canonical identity, for linking.
+        "album_id": int(album_id or 0),
+        "mb_releasegroupid": mb_releasegroupid,
         "aldir": aldir,
         "imported_at": int(time.time()),
     }
+    if transaction_id:
+        entry["transaction_id"] = transaction_id
     with _recent_imports_lock:
         try:
-            existing = json.loads(_RECENT_IMPORTS_FILE.read_text()) if _RECENT_IMPORTS_FILE.exists() else []
-        except Exception:
-            existing = []
+            existing = _load_recent_imports_strict()
+        except RecentImportsUnreadable:
+            existing = _set_aside_corrupt_recent_imports()
         existing.insert(0, entry)
-        _RECENT_IMPORTS_FILE.write_text(json.dumps(existing[:100], indent=2))
+        atomic_write_json(_RECENT_IMPORTS_FILE, existing[:100], indent=2)
 
 
-def _record_recent_import_for_album(album_id: Any, log: List[str], *, mb_albumid: str = "", aldir: str = "") -> None:
+class RecentImportsUnreadable(RuntimeError):
+    """The History file is not a readable JSON list; nothing was changed."""
+
+
+def _load_recent_imports_strict() -> List[Any]:
+    """The History rows for a load-modify-write. A torn or malformed file is
+    an error the caller retries, never an empty History it would then save
+    over the original (#893 review F6). Hold ``_recent_imports_lock``."""
+    if not _RECENT_IMPORTS_FILE.exists():
+        return []
+    try:
+        data = json.loads(_RECENT_IMPORTS_FILE.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise RecentImportsUnreadable("the Recently Imported file is not valid JSON") from exc
+    if not isinstance(data, list):
+        raise RecentImportsUnreadable("the Recently Imported file is not a list")
+    return data
+
+
+def _set_aside_corrupt_recent_imports() -> List[Any]:
+    """Move an unreadable History file aside as
+    ``recent_imports.json.corrupt-<ts>`` so recording can go on with a fresh
+    one (#893 N7). Only the recorder does this; a rollback's fenced step
+    still raises on a torn read and retries. Hold ``_recent_imports_lock``."""
+    # A unique name, created without ever replacing an earlier one (N-D):
+    # O_EXCL fails if the name exists. A copy, not a hard link, so a data
+    # folder on a filesystem without hard links works too (R3-10); the
+    # original name goes only once the copy is on disk.
+    aside = _RECENT_IMPORTS_FILE.with_name(
+        f"{_RECENT_IMPORTS_FILE.name}.corrupt-{int(time.time())}-{uuid.uuid4().hex[:8]}")
+    data = _RECENT_IMPORTS_FILE.read_bytes()
+    fd = os.open(aside, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.unlink(_RECENT_IMPORTS_FILE)
+    _app_logger.warning("The Recently Imported file was unreadable; kept it as %s and started a new one.", aside.name)
+    return []
+
+
+def _recent_import_fingerprint(entry: Any) -> str:
+    return hashlib.sha256(json.dumps(entry, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _recent_import_target(transaction_id: str, mb_albumid: str = "", aldir: str = "") -> Optional[Dict[str, Any]]:
+    """Which History row a rolled-back import removes, as an exact identity:
+    ``{"fingerprint", "count"}``, the row's content hash and how many rows
+    with that content the file holds now. None when there is no such row.
+
+    The row recorded with ``transaction_id`` (QA-N4); for a transaction from
+    before rows carried the id, the newest legacy row (no id) with this
+    release and folder. A row that names another transaction is never it."""
+    with _recent_imports_lock:
+        existing = _load_recent_imports_strict()
+        row = next((e for e in existing if transaction_id and isinstance(e, dict)
+                    and e.get("transaction_id") == transaction_id), None)
+        if row is None and mb_albumid and aldir:
+            row = next((e for e in existing if isinstance(e, dict)
+                        and not e.get("transaction_id") and e.get("mb_albumid") == mb_albumid
+                        and os.path.normpath(str(e.get("aldir") or "")) == os.path.normpath(aldir)), None)
+        if row is None:
+            return None
+        fingerprint = _recent_import_fingerprint(row)
+        return {"fingerprint": fingerprint, "row": row,
+                "count": sum(1 for e in existing if _recent_import_fingerprint(e) == fingerprint)}
+
+
+def _forget_recent_import_target(target: Dict[str, Any]) -> bool:
+    """Remove the row ``target`` names, once. While the file still holds as
+    many rows with that content as when the target was taken, one goes;
+    fewer means an earlier attempt already removed it, so a retry after a
+    crash never removes a second identical row (#893 review F5). The file is
+    replaced atomically. True when the row is gone."""
+    fingerprint, count = str(target.get("fingerprint") or ""), int(target.get("count") or 0)
+    row = target.get("row")
+    with _recent_imports_lock:
+        existing = _load_recent_imports_strict()
+        # The full row (transaction id included) must match, not only its
+        # hash (N6); a target pinned before rows were kept has none.
+        matches = [i for i, e in enumerate(existing) if _recent_import_fingerprint(e) == fingerprint
+                   and (row is None or e == row)]
+        if len(matches) < count or not matches:
+            return True
+        del existing[matches[0]]
+        atomic_write_json(_RECENT_IMPORTS_FILE, existing, indent=2)
+        return True
+
+
+def _forget_recent_import(transaction_id: str, mb_albumid: str = "", aldir: str = "") -> bool:
+    """Drop the History row of an import that was rolled back (Q1b-D13), in
+    one go. True when a row was removed."""
+    target = _recent_import_target(transaction_id, mb_albumid, aldir)
+    return bool(target) and _forget_recent_import_target(target)
+
+
+def _record_recent_import_for_album(album_id: Any, log: List[str], *, mb_albumid: str = "", aldir: str = "",
+                                    transaction_id: str = "") -> None:
     """One History row for an album an import just added. Reads the album
     back from Beets for artist/album/year/tracks; a failed read still records
-    the folder. Never fails the import."""
+    the folder. Never fails the import.
+
+    With ``transaction_id`` the write runs only while that import still
+    stands (``while_import_stands``, #893 review F7); the Beets reads happen
+    before, so the transaction store lock is held only for the file write
+    (N3)."""
     try:
-        artist, album, year, tracks = "", Path(aldir).name if aldir else "", 0, 0
+        artist, album, year, tracks, rgid = "", Path(aldir).name if aldir else "", 0, 0, ""
         if album_id:
             try:
                 row = composite_workflows.get_album(int(album_id))
@@ -3683,7 +4059,17 @@ def _record_recent_import_for_album(album_id: Any, log: List[str], *, mb_albumid
                 album = _s(row.get("album")) or album or Path(aldir).name
                 year = int(row.get("year") or 0)
                 mb_albumid = mb_albumid or _s(row.get("mb_albumid"))
-        _record_recent_import(artist, album, year, tracks, mb_albumid, aldir)
+                rgid = _s(row.get("mb_releasegroupid")).strip().lower()
+
+        def write() -> None:
+            _record_recent_import(artist, album, year, tracks, mb_albumid, aldir,
+                                  album_id=int(album_id or 0), mb_releasegroupid=rgid,
+                                  transaction_id=transaction_id)
+
+        if not transaction_id:
+            write()
+        elif not composite_workflows.while_import_stands(transaction_id, write):
+            log.append("  [recent] The import was rolled back meanwhile; no History row was added.")
     except Exception as ex:
         log.append(f"  [recent] Warning: {ex}")
 
@@ -3787,6 +4173,23 @@ def _ai_import_folder(folder_path: str, mb_albumid: str, suggestion: dict,
     # new album with that Release ID and Release Group.
     aid = int(atomic_res["album_id"])
     log.append(f"  Beets imported album_id={aid} as release {mb_albumid} (verified).")
+    try:
+        return _ai_import_folder_after_apply(aid, folder_path, mb_albumid, suggestion, log, cancel_event,
+                                             operation_id=_s(atomic_res.get("operation_id")))
+    except Exception as ex:
+        # The album is committed: every later failure (cancel, identity
+        # read-back, artwork, bookkeeping) carries it, so the caller records the
+        # kept album instead of "nothing was imported" and a retry never imports
+        # the folder a second time (#894 review).
+        if not getattr(ex, "kept_album_ids", None):
+            ex.kept_album_ids = [aid]  # type: ignore[attr-defined]
+        raise
+
+
+def _ai_import_folder_after_apply(aid: int, folder_path: str, mb_albumid: str, suggestion: dict,
+                                  log: list, cancel_event=None, operation_id: str = "") -> Dict[str, Any]:
+    """Everything ``_ai_import_folder`` does once Beets committed ``aid``
+    (``operation_id``: the confirmed-import transaction, #893 F7)."""
     if cancel_event and cancel_event.is_set():
         raise RuntimeError("cancelled")
 
@@ -3803,8 +4206,13 @@ def _ai_import_folder(folder_path: str, mb_albumid: str, suggestion: dict,
         except Exception:
             pass
 
-    _record_recent_import_for_album(aid, log, mb_albumid=mb_albumid)
-    _remove_pending_review_for_path(folder_path, log)
+    # The History row fences itself by the transaction id (#893 F7, N3).
+    _record_recent_import_for_album(aid, log, mb_albumid=mb_albumid,
+                                    transaction_id=operation_id)
+    # #893 review F7: never after a rollback of this import won the race.
+    if not composite_workflows.while_import_stands(operation_id,
+                                                   lambda: _remove_pending_review_for_path(folder_path, log)):
+        log.append("  [bookkeeping] The import was rolled back meanwhile; History and Review were left as the rollback set them.")
     try:
         imported_album = lib.get_album(int(aid))
         if imported_album:

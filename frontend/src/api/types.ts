@@ -622,6 +622,19 @@ export interface ApiOkResponse {
   error?: string | null;
 }
 
+/** A non-blocking problem setup completed with (e.g. `musicbrainz_not_loaded`). */
+export interface SetupCompleteWarning {
+  id: string;
+  severity: string;
+  message: string;
+}
+
+/** POST /api/setup/complete. */
+export interface SetupCompleteResponse extends ApiOkResponse {
+  message?: string;
+  warnings?: SetupCompleteWarning[];
+}
+
 /** Missing-track recovery sweep counts (#762). Canonical names are duplicated
  * with the raw advancer names (examined=scanned, recovered=handed_off,
  * still_unresolved=kept_review); bind either. All optional: the status is `{}`
@@ -807,6 +820,9 @@ export interface TransactionSettingsResponse {
 export interface SetupPathCheck {
   path: string;
   exists: boolean;
+  /** Overall usability: exists AND is a dir AND readable (AND writable where required).
+   * False means the path is configured but not usable (e.g. not mounted into the container). */
+  ok?: boolean;
   readable?: boolean;
   writable?: boolean;
   error?: string;
@@ -968,6 +984,8 @@ export interface SetupStatusResponse {
      * services and togglable Beets plugins as visually distinct groups
      * instead of one flat list. */
     category?: 'service' | 'beets_plugin' | string;
+    /** musicbrainz only: why Beets did not load it; null when connected. */
+    cause?: MusicbrainzCause | null;
   }>;
   plugins?: BeetsPluginsReport;
   plugins_ready?: boolean;
@@ -989,11 +1007,41 @@ export interface PluginHealthStatus {
   template_fields_available?: Record<string, boolean>;
   errors?: string[];
   note: string;
+  /** musicbrainz only: why Beets did not load it; null otherwise. Read this, never `note`. */
+  cause?: MusicbrainzCause | null;
+}
+
+/** Why Beets did not load musicbrainz (backend/beets_plugins.py musicbrainz_cause). */
+export type MusicbrainzCause = 'not_listed' | 'disabled_plugins' | 'enabled_false' | 'listed_not_loaded' | 'config_invalid';
+
+/** GET /api/setup/plugins/recommended[?plugins=a,b]: with `plugins`, missing/would_change/diff
+ * describe exactly what the apply for that list writes; an unknown name is a 400. */
+export interface RecommendedPluginsPreview {
+  recommended: string[];
+  configured: string[];
+  missing: string[];
+  would_change: boolean;
+  diff: string;
+  /** Send back to apply: config.yaml changed since this preview is a 409 (config_revision_conflict). */
+  revision: string;
+}
+
+/** POST /api/setup/plugins/recommended/apply {plugins: [...]}. */
+export interface RecommendedPluginsApplyResponse {
+  ok: boolean;
+  changed: boolean;
+  added: string[];
+  backup: string | null;
+  restart_required: boolean;
+  /** The restart instruction; present whenever restart_required is true. */
+  message?: string;
 }
 
 export interface BeetsPluginsReport {
   ok: boolean;
   all_required_healthy: boolean;
+  /** Verification itself could not run: plugin state is unknown, never ready (#892 G6). */
+  verification_failed?: boolean;
   required_count: number;
   required_healthy_count: number;
   plugins: PluginHealthStatus[];
@@ -1509,7 +1557,8 @@ export interface AiBatchState {
 }
 
 export interface AiBatchStatusResponse extends ApiOkResponse {
-  state: AiBatchState;
+  /** null when no id was given and no batch exists (200 since WB-01). */
+  state: AiBatchState | null;
 }
 
 export type { JobStatus };
@@ -1518,6 +1567,7 @@ export interface JobResponse extends ApiOkResponse {
   job_id?: string;
   status: JobStatus;
   log?: string[];
+  finished_at?: number | null;
   // PythonJob return value — present only when status === 'success'
   result?: Record<string, unknown>;
   /** Structured progress a Python job publishes (job_engine update_state). */
@@ -2296,16 +2346,121 @@ export interface AcquisitionQueueResponse extends ApiOkResponse {
   counts: {
     all?: number;
     beets: number;
-    lidarr: number;
-    merged: number;
-    unmonitored?: number;
+    /** null while Lidarr is unavailable: unknown, not zero (WB-01 T1.2). */
+    lidarr: number | null;
+    merged: number | null;
+    unmonitored?: number | null;
   };
   album_types?: Record<string, number>;
   cache?: AcquisitionQueueCache;
   download_sources?: AcquisitionDownloadSources;
   library_error?: string;
   wanted_error?: string;
+  /** The Lidarr side of the list (WB-01 T1.2); absent on older servers. */
+  lidarr?: LidarrWantedStatus;
   library_version?: number;
+}
+
+export type LidarrWantedState = 'available' | 'stale' | 'unavailable' | 'not_configured';
+
+export interface LidarrWantedStatus {
+  state: LidarrWantedState;
+  /** Exact when available/stale (0 is a real 0); null when unavailable or not configured. */
+  wanted_count: number | null;
+  error: string | null;
+  fetched_at?: number | null;
+  age_seconds: number | null;
+  retryable: boolean;
+  last_good: { wanted_count: number; fetched_at: number; age_seconds: number } | null;
+}
+
+export interface LidarrRetryResponse extends ApiOkResponse {
+  job_id: string;
+  already_running: boolean;
+}
+
+// ── Download All batch state, schema 1 (WB-01 T1.1, backend/acquisition_batch.py) ──
+
+export type DownloadBatchStage =
+  | 'pending' | 'searching' | 'queued_at_peer' | 'transferring' | 'stalled' | 'validating'
+  | 'awaiting_import_slot' | 'matching' | 'importing' | 'awaiting_review' | 'verified_in_library' | 'finished';
+
+export type DownloadBatchOutcome =
+  | 'imported' | 'partial' | 'already_present' | 'transferred' | 'review'
+  | 'skipped' | 'cancelled' | 'failed' | 'interrupted';
+
+export interface DownloadBatchTransfer {
+  files_total: number | null;
+  files_done: number | null;
+  /** Bytes, speed and ETA are null unless `reliable` is true. */
+  bytes_total: number | null;
+  bytes_done: number | null;
+  speed_bps: number | null;
+  eta_seconds: number | null;
+  reliable: boolean;
+  provider?: string;
+  provider_state?: string;
+  peer?: string;
+  files_failed?: number | null;
+}
+
+export interface DownloadBatchItem {
+  index: number;
+  key: string;
+  artist: string;
+  album: string;
+  year: string;
+  mbid: string;
+  release_group_id: string;
+  child_job_id: string;
+  import_job_id: string;
+  stage: DownloadBatchStage;
+  stage_at: number | null;
+  outcome: DownloadBatchOutcome | null;
+  reason_code: string;
+  error: string;
+  wait_reason: string;
+  next_retry_at: number | null;
+  last_progress_at: number | null;
+  started_at: number | null;
+  finished_at: number | null;
+  library_effect?: string;
+  tracks: { expected: number | null; local_before: number | null; local_after: number | null; missing: unknown[]; verified: boolean };
+  transfer: DownloadBatchTransfer;
+  library: { album_id: number; verified: boolean; check: string; error: string };
+  review: { id?: string; path?: string; [key: string]: unknown } | null;
+}
+
+export interface DownloadBatchSummary {
+  albums: Record<DownloadBatchOutcome | 'pending' | 'running' | 'total', number>;
+  tracks: { expected: number; local_before: number; local_after: number; added: number; missing: number; albums_verified: number };
+  files: { total: number; done: number; albums_reporting: number };
+}
+
+export interface DownloadBatch {
+  schema: number;
+  batch_id: string;
+  job_status: string;
+  method: string;
+  mode: string;
+  retry_of: string;
+  status: string;
+  seq: number;
+  started_at: number;
+  updated_at: number;
+  finished_at: number | null;
+  current_index: number | null;
+  skipped_before_start: number;
+  items: DownloadBatchItem[];
+  summary: DownloadBatchSummary;
+}
+
+export interface DownloadBatchRetryResponse extends ApiOkResponse {
+  job_id: string;
+  retry_of: string;
+  mode: 'retry_failed' | 'resume';
+  count: number;
+  items: Array<{ key: string; index: number; outcome: string; action: string; reason?: string }>;
 }
 
 export interface AcquisitionQueueRefreshResponse extends ApiOkResponse {
@@ -2364,6 +2519,11 @@ export interface AcquisitionDownloadAllLastJob {
 export interface AcquisitionDownloadAllActiveResponse extends ApiOkResponse {
   active: boolean;
   job: JobResponse | null;
+  /** The structured state of `job` only (WB-01 T1.1); null for a batch that predates it. */
+  batch?: DownloadBatch | null;
+  /** The batch before `job`, separately; never a source for `job`'s numbers. */
+  previous_batch?: DownloadBatch | null;
+  /** The persisted record, returned only when it is the same batch as `job`. */
   last_job?: AcquisitionDownloadAllLastJob | null;
 }
 
@@ -2431,6 +2591,11 @@ export interface SpotiflacStatus {
 export interface LidarrCommandResponse extends ApiOkResponse {
   command_id?: number;
   status?: string;
+  /** Album ids sent to Lidarr, and those not sent with a plain reason (#889 round 11). */
+  searched?: number[];
+  skipped?: Array<{ album_id: number; reason_code: string; reason: string }>;
+  reason_code?: string;
+  reason?: string;
 }
 
 export interface DownloadAlbumPayload {
@@ -3078,6 +3243,8 @@ export interface ConfigFileResponse extends ApiOkResponse {
 export interface ConfigSaveResponse extends ApiOkResponse {
   revision?: string;
   backed_up?: boolean;
+  restart_required?: boolean;
+  message?: string;
 }
 export type MusicFormatLayout = 'mono' | 'stereo' | '2.1' | '5.1' | '7.1' | 'atmos';
 export type MusicFormatKey = 'flac' | 'mp3' | 'aac' | 'alac' | 'opus' | 'wav' | 'eac3' | 'truehd';
@@ -3164,6 +3331,9 @@ export interface RecentImport {
   album: string;
   year: string | number;
   mb_albumid: string;
+  /** The library album and its canonical release group (WB-01; absent on older entries). */
+  album_id?: number;
+  mb_releasegroupid?: string;
   mb_url?: string;
   confidence?: string;
   reason?: string;

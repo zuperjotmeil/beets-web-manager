@@ -7,7 +7,9 @@ import type { Job } from '../types/api';
 import type { DedupScanState } from '../api/types';
 
 const JOB_POLL_MS = 3_000;
-const GLOBAL_JOBS_RUNNING_POLL_MS = 15_000;
+// While anything runs, the shared list is re-read at the single-job cadence: a short job (a
+// page load's ~15 ms disk reconciliation) must not stay "running" on screen for 15 s (WB-01 Q1-D02).
+const GLOBAL_JOBS_RUNNING_POLL_MS = JOB_POLL_MS;
 const GLOBAL_JOBS_FAILED_POLL_MS = 60_000;
 
 // ── useInterval ───────────────────────────────────────────────────────────────
@@ -43,7 +45,14 @@ export function useJobPoll(jobId: string | null, enabled = true): {
     },
     staleTime: 1_000,
     gcTime: 5 * 60_000,
-    refetchInterval: (q) => (q.state.data?.status === 'running' ? JOB_POLL_MS : false),
+    // Keep asking while the job runs, and after a failed read (other than 404, the job is gone):
+    // a status we could not read is unknown, never "still running" frozen on screen.
+    // A 404 stops polling even when the last good read said "running".
+    refetchInterval: (q) => {
+      const err = q.state.error;
+      if (err) return err instanceof ApiError && err.httpStatus === 404 ? false : JOB_POLL_MS;
+      return q.state.data?.status === 'running' ? JOB_POLL_MS : false;
+    },
   });
 
   return {
@@ -59,6 +68,8 @@ export function useGlobalJobs(): {
   running: number;
   failed: number;
   jobs: Job[];
+  /** The last job-list read failed: `jobs` is the last known list, not the current one. */
+  error: boolean;
   refresh: () => void;
 } {
   const queryClient = useQueryClient();
@@ -96,7 +107,7 @@ export function useGlobalJobs(): {
     return () => window.removeEventListener('beets:jobs-changed', handleJobsChanged);
   }, [refresh]);
 
-  return { running, failed, jobs, refresh };
+  return { running, failed, jobs, error: query.isError, refresh };
 }
 
 // ── useEngineProbe ────────────────────────────────────────────────────────────
@@ -156,7 +167,7 @@ export function useDedupScan(jid: string | null): {
 // The server's configured DOWNLOADS_ROOT, as reported by GET /api/setup/status
 // (paths.downloads.path). `root` is '' while loading, on error, or when the
 // server reports no path -- callers must never substitute a hard-coded path.
-export function useDownloadsRoot(): { root: string; loading: boolean; error: string | null } {
+export function useDownloadsRoot(): { root: string; ok: boolean | undefined; loading: boolean; error: string | null } {
   const query = useQuery({
     queryKey: ['setup-status'],
     queryFn: () => getSetupStatus(),
@@ -165,6 +176,9 @@ export function useDownloadsRoot(): { root: string; loading: boolean; error: str
   const err = query.error;
   return {
     root: query.data?.paths?.downloads?.path?.trim() ?? '',
+    // Server-reported usability. `undefined` when loading or an older server
+    // omits it -- callers must warn only on an explicit `false`, never on unknown.
+    ok: query.data?.paths?.downloads?.ok,
     loading: query.isPending,
     error: err ? (errorMessage(err)) : null,
   };
@@ -185,12 +199,25 @@ export function useAiConfigured(): boolean | null {
   return typeof configured === 'boolean' ? configured : null;
 }
 
-/** User-facing problem text for a failed/empty downloads root, or '' when fine or still loading. */
-export function downloadsRootProblem({ root, loading, error }: ReturnType<typeof useDownloadsRoot>): string {
-  if (loading || root) return '';
-  return error
-    ? sentences(`Could not load the configured downloads folder (DOWNLOADS_ROOT) from setup status: ${error}`, 'Enter a path manually, or check System setup.')
-    : 'The server reported no downloads folder (DOWNLOADS_ROOT). Set it in the container environment, or enter a path manually.';
+/** User-facing problem text for a failed/empty/unusable downloads root, or '' when fine or still loading. */
+export function downloadsRootProblem({ root, ok, loading, error }: ReturnType<typeof useDownloadsRoot>): string {
+  if (loading) return '';
+  if (!root) {
+    return error
+      ? sentences(`Could not load the configured downloads folder (DOWNLOADS_ROOT) from setup status: ${error}`, 'Enter a path manually, or check System setup.')
+      : 'The server reported no downloads folder (DOWNLOADS_ROOT). Set it in the container environment, or enter a path manually.';
+  }
+  // A path is configured but the server reports it is not usable -- typically
+  // DOWNLOADS_ROOT is not mounted into the container, or is not readable/writable.
+  // Prefilling it anyway (as Intake/Dedup do) then yields a confusing empty scan,
+  // so surface the real problem. Warn only on an explicit false, never on unknown.
+  if (ok === false) {
+    return sentences(
+      `The configured downloads folder (DOWNLOADS_ROOT) "${root}" is not usable -- it may not be mounted into the container, or is not readable/writable.`,
+      'Fix the mount in the container environment, or enter a path manually, then check System setup.',
+    );
+  }
+  return '';
 }
 
 // ── useJobKill ────────────────────────────────────────────────────────────────
